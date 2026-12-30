@@ -14,7 +14,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {} };
+let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {}, ocProjects: {} };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (_) {}
 let saveTimer = null;
 function save() {
@@ -89,7 +89,7 @@ const fail = (res, status, message, extra) => send(res, status, Object.assign({ 
 function readBody(req) {
   return new Promise((resolve) => {
     let raw = '';
-    req.on('data', (c) => { raw += c; if (raw.length > 1e6) req.destroy(); });
+    req.on('data', (c) => { raw += c; if (raw.length > 3e6) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(raw || '{}')); } catch (_) { resolve({}); } });
   });
 }
@@ -584,6 +584,202 @@ const server = http.createServer(async (req, res) => {
           members: r.members.map((m) => ({ username: m, nickname: (db.users[m] || {}).nickname || m, checked: day.includes(m) })) };
       });
       return send(res, 200, { ok: true, list });
+    }
+
+
+    // ---------- 出游吧OC：企划/文字游戏（大富翁/狼人杀/角色扮演） ----------
+    // 设卡图片只存用户主动上传的一张小图（客户端已压缩），仅企划成员/主持可看；
+    // 不溶图、不开源、不作其他用途。企划到期自动解散但保留在「以往企划」里。
+    const ocProjects = () => (db.ocProjects = db.ocProjects || {});
+    const ocRole = (proj, username) => proj.host === username ? 'host'
+      : (proj.coHosts || []).includes(username) ? 'cohost'
+      : (proj.members || []).some((m) => m.username === username && m.status === 'approved') ? 'member' : null;
+    const ocExpire = (proj) => {
+      if (proj.status === 'open' && proj.endsAt && Date.now() > proj.endsAt) { proj.status = 'dissolved'; proj.dissolvedAt = proj.endsAt; save(); }
+    };
+    const ocView = (proj, viewer) => {
+      ocExpire(proj);
+      const role = ocRole(proj, viewer);
+      const now = Date.now();
+      return {
+        id: proj.id, code: proj.code, name: proj.name, type: proj.type, worldview: proj.worldview,
+        background: proj.background, needReview: !!proj.needReview, status: proj.status,
+        host: proj.host, coHosts: proj.coHosts || [], myRole: role,
+        createdAt: proj.createdAt, endsAt: proj.endsAt || null, days: proj.days || 0,
+        announcement: proj.announcement || '', state: proj.state || {},
+        stats: proj.stats || {}, schedule: proj.schedule || [], timeline: proj.timeline || [],
+        checkins: proj.checkins || {}, log: (proj.log || []).slice(-200),
+        members: (proj.members || []).map((m) => {
+          const revealed = !m.secretRole || (m.revealAt && now >= m.revealAt);
+          const canSeeSecret = revealed || role === 'host' || role === 'cohost' || m.username === viewer;
+          return {
+            username: m.username, nickname: (db.users[m.username] || {}).nickname || m.username,
+            ocName: m.ocName, status: m.status, joinedAt: m.joinedAt,
+            cardText: (role || m.username === viewer) ? (m.cardText || '') : '',
+            cardImage: (role || m.username === viewer) ? (m.cardImage || '') : '',
+            secretRole: canSeeSecret ? (m.secretRole || '') : '？？？（未到时间线）',
+            revealAt: m.revealAt || null, revealed: !!revealed,
+          };
+        }),
+      };
+    };
+    const ocFind = (body) => {
+      const all = ocProjects();
+      if (body.id && all[body.id]) return all[body.id];
+      const code = String(body.code || '').trim().toUpperCase();
+      return Object.values(all).find((x) => x.code === code) || null;
+    };
+    const ocLog = (proj, text) => { (proj.log = proj.log || []).push({ at: Date.now(), text: String(text).slice(0, 300) }); proj.log = proj.log.slice(-500); };
+
+    if (p === '/api/oc/projects' && req.method === 'POST') {
+      if (needAuth()) return;
+      const days = Math.max(0, Math.min(365, Number(body.days) || 0));
+      const coHosts = (Array.isArray(body.coHosts) ? body.coHosts : []).slice(0, 5)
+        .map((c) => { const u = userByCode(c) || db.users[String(c).trim()]; return u ? u.username : null; })
+        .filter((x) => x && x !== me.username);
+      let code; do { code = 'OC-' + Array.from({ length: 6 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join(''); }
+      while (Object.values(ocProjects()).some((x) => x.code === code));
+      const proj = {
+        id: crypto.randomUUID(), code,
+        name: String(body.name || '未命名企划').slice(0, 40),
+        type: ['monopoly', 'werewolf', 'roleplay'].includes(body.type) ? body.type : 'roleplay',
+        worldview: String(body.worldview || '现代').slice(0, 30),
+        background: String(body.background || '').slice(0, 2000),
+        needReview: !!body.needReview, host: me.username, coHosts,
+        members: [{ username: me.username, ocName: String(body.ocName || '').slice(0, 30), status: 'approved', cardText: '', cardImage: '', joinedAt: Date.now() }],
+        status: 'open', days, createdAt: Date.now(),
+        endsAt: days ? Date.now() + days * 86400000 : null,
+        announcement: '', state: {}, stats: {}, schedule: [], timeline: [], checkins: {}, log: [],
+      };
+      ocLog(proj, me.nickname + ' 创建了企划「' + proj.name + '」（' + proj.worldview + '）');
+      ocProjects()[proj.id] = proj; save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username) });
+    }
+    if (p === '/api/oc/projects' && req.method === 'GET') {
+      if (needAuth()) return;
+      const mine = Object.values(ocProjects())
+        .filter((x) => x.host === me.username || (x.coHosts || []).includes(me.username)
+          || (x.members || []).some((m) => m.username === me.username))
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((x) => ocView(x, me.username));
+      // 招募大厅：公开招募中（未解散）的企划，只给概要
+      const hall = Object.values(ocProjects())
+        .filter((x) => { ocExpire(x); return x.status === 'open' && x.recruiting !== false; })
+        .sort((a, b) => b.createdAt - a.createdAt).slice(0, 50)
+        .map((x) => ({ id: x.id, code: x.code, name: x.name, type: x.type, worldview: x.worldview,
+          background: String(x.background || '').slice(0, 120), needReview: !!x.needReview,
+          hostName: (db.users[x.host] || {}).nickname || x.host,
+          memberCount: (x.members || []).filter((m) => m.status === 'approved').length,
+          endsAt: x.endsAt || null, createdAt: x.createdAt }));
+      return send(res, 200, { ok: true, projects: mine, hall });
+    }
+    if (p === '/api/oc/projects/join' && req.method === 'POST') {
+      if (needAuth()) return;
+      const proj = ocFind(body);
+      if (!proj) return fail(res, 404, '找不到这个企划，检查一下企划码');
+      ocExpire(proj);
+      if (proj.status !== 'open') return fail(res, 400, '这个企划已经解散了，可以在以往企划里回看');
+      const img = String(body.cardImage || '');
+      if (img && (!img.startsWith('data:image/') || img.length > 900000)) return fail(res, 400, '设卡图片太大了，换一张小一点的（客户端会自动压缩）');
+      let m = (proj.members || []).find((x) => x.username === me.username);
+      if (!m) {
+        m = { username: me.username, joinedAt: Date.now() };
+        proj.members.push(m);
+      }
+      m.ocName = String(body.ocName || m.ocName || '').slice(0, 30);
+      m.cardText = String(body.cardText || '').slice(0, 1000);
+      if (img) m.cardImage = img;
+      m.status = (proj.needReview && proj.host !== me.username && !(proj.coHosts || []).includes(me.username)) ? 'pending' : 'approved';
+      ocLog(proj, me.nickname + ' 以 OC「' + (m.ocName || '未命名') + '」' + (m.status === 'pending' ? '投递设卡，等待审核' : '加入企划'));
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username), status: m.status });
+    }
+    if (p === '/api/oc/projects/review' && req.method === 'POST') {
+      if (needAuth()) return;
+      const proj = ocFind(body); if (!proj) return fail(res, 404, '找不到这个企划');
+      const role = ocRole(proj, me.username);
+      if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以审核设卡');
+      const m = (proj.members || []).find((x) => x.username === body.username);
+      if (!m) return fail(res, 404, '找不到这个成员');
+      m.status = body.approve ? 'approved' : 'rejected';
+      ocLog(proj, me.nickname + (body.approve ? ' 通过了 ' : ' 未通过 ') + ((db.users[m.username] || {}).nickname || m.username) + ' 的设卡审核');
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username) });
+    }
+    if (p === '/api/oc/projects/manage' && req.method === 'POST') {
+      if (needAuth()) return;
+      const proj = ocFind(body); if (!proj) return fail(res, 404, '找不到这个企划');
+      const role = ocRole(proj, me.username);
+      if (!role) return fail(res, 403, '你不在这个企划里');
+      const act = String(body.action || '');
+      if (act === 'rename') {
+        if (role !== 'host') return fail(res, 403, '只有主持人可以改企划名字');
+        proj.name = String(body.name || proj.name).slice(0, 40);
+        ocLog(proj, '主持人把企划改名为「' + proj.name + '」');
+      } else if (act === 'announce') {
+        if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以发公告');
+        proj.announcement = String(body.text || '').slice(0, 500);
+        ocLog(proj, '📢 公告：' + proj.announcement);
+      } else if (act === 'recruiting') {
+        if (role !== 'host') return fail(res, 403, '只有主持人可以开关招募');
+        proj.recruiting = !!body.on;
+      } else if (act === 'cohost') {
+        if (role !== 'host') return fail(res, 403, '只有主持人可以设副主持');
+        const u = userByCode(body.friendCode) || db.users[String(body.username || '').trim()];
+        if (!u) return fail(res, 404, '找不到这个用户，填好友码试试');
+        proj.coHosts = proj.coHosts || [];
+        if (body.remove) proj.coHosts = proj.coHosts.filter((x) => x !== u.username);
+        else if (!proj.coHosts.includes(u.username)) proj.coHosts.push(u.username);
+        ocLog(proj, u.nickname + (body.remove ? ' 不再是副主持' : ' 成为副主持'));
+      } else if (act === 'secret-role') {
+        if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以设隐秘身份');
+        const m = (proj.members || []).find((x) => x.username === body.username);
+        if (!m) return fail(res, 404, '找不到这个成员');
+        m.secretRole = String(body.secretRole || '').slice(0, 60);
+        m.revealAt = body.revealAt ? Number(body.revealAt) : null;
+        ocLog(proj, '主持人安排了一个后期身份（到时间线才暴露）');
+      } else if (act === 'checkin') {
+        const day = today();
+        proj.checkins = proj.checkins || {};
+        const list = proj.checkins[day] || (proj.checkins[day] = []);
+        if (!list.includes(me.username)) { list.push(me.username); ocLog(proj, me.nickname + ' 企划签到'); }
+      } else if (act === 'schedule') {
+        if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以排期');
+        proj.schedule = (Array.isArray(body.schedule) ? body.schedule : []).slice(0, 100)
+          .map((x) => ({ date: String(x.date || '').slice(0, 10), ocName: String(x.ocName || '').slice(0, 30), note: String(x.note || '').slice(0, 100) }));
+      } else if (act === 'timeline') {
+        if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以改时间线');
+        proj.timeline = (Array.isArray(body.timeline) ? body.timeline : []).slice(0, 100)
+          .map((x) => ({ date: String(x.date || '').slice(0, 10), title: String(x.title || '').slice(0, 80) }));
+      } else if (act === 'dissolve') {
+        if (role !== 'host') return fail(res, 403, '只有主持人可以解散企划');
+        proj.status = 'dissolved'; proj.dissolvedAt = Date.now();
+        ocLog(proj, '企划已解散，可在以往企划里回看');
+      } else return fail(res, 400, '未知操作');
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username) });
+    }
+    // 游戏动作：掷骰/移动/投票/数值变动/状态同步，统一走这里并写战报日志
+    if (p === '/api/oc/projects/action' && req.method === 'POST') {
+      if (needAuth()) return;
+      const proj = ocFind(body); if (!proj) return fail(res, 404, '找不到这个企划');
+      ocExpire(proj);
+      if (proj.status !== 'open') return fail(res, 400, '企划已解散，不能再进行游戏');
+      const role = ocRole(proj, me.username);
+      if (!role) return fail(res, 403, '你不在这个企划里（或设卡还没通过审核）');
+      if (body.state && typeof body.state === 'object') {
+        const raw = JSON.stringify(body.state);
+        if (raw.length > 60000) return fail(res, 400, '游戏状态太大了');
+        proj.state = body.state;
+      }
+      if (body.stats && typeof body.stats === 'object') {
+        const raw = JSON.stringify(body.stats);
+        if (raw.length > 60000) return fail(res, 400, '数值表太大了');
+        proj.stats = body.stats;
+      }
+      if (body.logText) ocLog(proj, body.logText);
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username) });
     }
 
     // 隔空投送全局收件：朋友在 APP 任意窗口都能收到并播放
