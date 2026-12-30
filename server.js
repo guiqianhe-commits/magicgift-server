@@ -14,7 +14,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {} };
+let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {} };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (_) {}
 let saveTimer = null;
 function save() {
@@ -110,6 +110,44 @@ function grantEffect(user) {
 }
 const pairKey = (a, b) => [a, b].sort().join('|');
 
+// 商店特效目录（金币兑换，种类做多，发送可多种叠加）
+const EFFECT_CATALOG = [
+  { name: '星星雨', icon: '⭐', price: 20 }, { name: '爱心泡泡', icon: '💗', price: 20 },
+  { name: '彩虹桥', icon: '🌈', price: 35 }, { name: '雪花飘飘', icon: '❄️', price: 25 },
+  { name: '烟花绽放', icon: '🎆', price: 50 }, { name: '萤火虫', icon: '✨', price: 30 },
+  { name: '樱花雨', icon: '🌸', price: 30 }, { name: '金币雨', icon: '🪙', price: 60 },
+  { name: '月亮灯', icon: '🌙', price: 35 }, { name: '太阳花开', icon: '🌻', price: 25 },
+  { name: '蝴蝶飞舞', icon: '🦋', price: 40 }, { name: '气球升空', icon: '🎈', price: 25 },
+  { name: '流星划过', icon: '☄️', price: 55 }, { name: '极光幕', icon: '🌌', price: 80 },
+  { name: '糖果雨', icon: '🍬', price: 30 }, { name: '泡泡浴', icon: '🫧', price: 20 },
+  { name: '羽毛飘落', icon: '🪶', price: 35 }, { name: '音符跳动', icon: '🎵', price: 25 },
+  { name: '小狗脚印', icon: '🐾', price: 30 }, { name: '猫爪拍拍', icon: '🐱', price: 30 },
+  { name: '草莓蛋糕', icon: '🍰', price: 45 }, { name: '珍珠光泽', icon: '🦪', price: 65 },
+  { name: '魔法闪粉', icon: '🪄', price: 70 }, { name: '云朵棉花糖', icon: '☁️', price: 25 },
+];
+function ensureCoins(user) {
+  if (typeof user.coins !== 'number') user.coins = 50; // 老用户/新用户欢迎金币
+  if (!user.coinLog || user.coinLog.date !== today()) user.coinLog = { date: today(), chat: 0, game: 0 };
+  return user.coins;
+}
+// 得币防刷：聊天每天最多 20、游戏每天最多 15，签到固定 20
+function earnCoins(user, amount, kind) {
+  ensureCoins(user);
+  const caps = { chat: 20, game: 15 };
+  if (caps[kind] != null) {
+    const room = Math.max(0, caps[kind] - (user.coinLog[kind] || 0));
+    amount = Math.min(amount, room);
+    user.coinLog[kind] = (user.coinLog[kind] || 0) + amount;
+  }
+  user.coins += amount;
+  return amount;
+}
+function grantEffectByName(user, name) {
+  const found = (user.effects || (user.effects = [])).find((e) => e.name === name);
+  if (found) found.count += 1; else user.effects.push({ id: crypto.randomUUID(), name, count: 1 });
+}
+
+
 // ---------- 路由 ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -135,7 +173,7 @@ const server = http.createServer(async (req, res) => {
       const user = {
         username, nickname: String(body.nickname || username).slice(0, 24),
         passwordHash: hashPassword(password), friendCode: newFriendCode(),
-        entryPasswordHash: null, friends: [], pendingIn: [], favorites: [], remarks: {}, effects: [],
+        entryPasswordHash: null, friends: [], pendingIn: [], favorites: [], remarks: {}, effects: [], coins: 50, coinLog: null,
         createdAt: Date.now(),
       };
       db.users[username] = user; save();
@@ -229,10 +267,23 @@ const server = http.createServer(async (req, res) => {
       const text = String(body.text || '').trim().slice(0, 2000);
       if (!target) return fail(res, 404, '找不到对方');
       if (!me.friends.includes(target.username)) return fail(res, 403, '先加好友才能聊天');
-      if (!text) return fail(res, 400, '消息不能为空');
-      const msg = { id: crypto.randomUUID(), from: me.username, to: target.username, text, at: Date.now() };
-      db.messages.push(msg); save();
-      return send(res, 200, { ok: true, message: msg });
+      // 发送照片/文件保留：用户主动发送才存，大小受限，不做任何 AI 处理/开源
+      let attachment = null;
+      if (body.attachment && body.attachment.dataUrl) {
+        const dataUrl = String(body.attachment.dataUrl);
+        if (dataUrl.length > 900000) return fail(res, 400, '文件太大了，压缩到 600KB 以内再发');
+        if (!/^data:(image\/(png|jpe?g|webp|gif)|application\/|text\/)/.test(dataUrl)) return fail(res, 400, '这个文件类型不能发');
+        attachment = { name: String(body.attachment.name || '文件').slice(0, 80), dataUrl,
+          kind: dataUrl.startsWith('data:image/') ? 'image' : 'file' };
+      }
+      if (!text && !attachment) return fail(res, 400, '消息不能为空');
+      const msg = { id: crypto.randomUUID(), from: me.username, to: target.username,
+        text: text || (attachment.kind === 'image' ? '[照片]' : '[文件] ' + attachment.name),
+        attachment, at: Date.now() };
+      db.messages.push(msg);
+      const earned = earnCoins(me, 1, 'chat'); // 发消息得 1 金币，每日上限 20
+      save();
+      return send(res, 200, { ok: true, message: msg, coins: me.coins, earned });
     }
     if (p === '/api/chat' && req.method === 'GET') {
       if (needAuth()) return;
@@ -290,9 +341,10 @@ const server = http.createServer(async (req, res) => {
       const list = db.checkins[me.username] || (db.checkins[me.username] = []);
       const already = list.includes(today());
       let granted = null;
-      if (!already) { list.push(today()); granted = grantEffect(me); }
+      let earned = 0;
+      if (!already) { list.push(today()); granted = grantEffect(me); earned = earnCoins(me, 20, 'checkin'); }
       save();
-      return send(res, 200, { ok: true, already, total: list.length, dates: list.slice(-31), granted });
+      return send(res, 200, { ok: true, already, total: list.length, dates: list.slice(-31), granted, coins: ensureCoins(me), earned });
     }
     if (p === '/api/checkin' && req.method === 'GET') {
       if (needAuth()) return;
@@ -413,8 +465,9 @@ const server = http.createServer(async (req, res) => {
       db.messages.push({ id: crypto.randomUUID(), from: me.username, to: target.username, type: 'game',
         text: game.status === 'done' ? `${me.nickname} ${label}：${game.result}` : `${me.nickname} 发起石头剪刀布，等你出招`,
         gameId: game.id, at: Date.now() });
+      const earned = game.status === 'done' ? earnCoins(me, 3, 'game') : 0;
       save();
-      return send(res, 200, { ok: true, game: { ...game, fromChoice: undefined } });
+      return send(res, 200, { ok: true, game: { ...game, fromChoice: undefined }, coins: ensureCoins(me), earned });
     }
     if (p === '/api/games/respond' && req.method === 'POST') {
       if (needAuth()) return;
@@ -427,8 +480,11 @@ const server = http.createServer(async (req, res) => {
         : beats[game.fromChoice] === game.toChoice ? '发起方胜' : '应战方胜';
       db.messages.push({ id: crypto.randomUUID(), from: me.username, to: game.from, type: 'game',
         text: `石头剪刀布结果：${game.fromChoice} 对 ${game.toChoice}，${game.result}`, gameId: game.id, at: Date.now() });
+      earnCoins(me, 3, 'game');
+      const fromUser = db.users[game.from];
+      if (fromUser) earnCoins(fromUser, 3, 'game');
       save();
-      return send(res, 200, { ok: true, game });
+      return send(res, 200, { ok: true, game, coins: ensureCoins(me) });
     }
     if (p === '/api/games' && req.method === 'GET') {
       if (needAuth()) return;
@@ -439,22 +495,106 @@ const server = http.createServer(async (req, res) => {
     // 隔空投送：特效背包 + 好友间投送（签到盲盒自动入包）
     if (p === '/api/effects' && req.method === 'GET') {
       if (needAuth()) return;
-      return send(res, 200, { ok: true, effects: me.effects || [] });
+      return send(res, 200, { ok: true, effects: me.effects || [], coins: ensureCoins(me) });
+    }
+    // 商店：金币兑换隔空投送特效
+    if (p === '/api/shop' && req.method === 'GET') {
+      if (needAuth()) return;
+      return send(res, 200, { ok: true, coins: ensureCoins(me), catalog: EFFECT_CATALOG, effects: me.effects || [],
+        earnRules: '发消息+1/条（每天最多20）、签到+20、小游戏+3/局（每天最多15）' });
+    }
+    if (p === '/api/shop/buy' && req.method === 'POST') {
+      if (needAuth()) return;
+      const item = EFFECT_CATALOG.find((c) => c.name === body.name);
+      if (!item) return fail(res, 404, '商店里没有这个特效');
+      ensureCoins(me);
+      if (me.coins < item.price) return fail(res, 400, '金币不够，还差 ' + (item.price - me.coins) + ' 个。聊天、签到、小游戏都能得币');
+      me.coins -= item.price;
+      grantEffectByName(me, item.name);
+      save();
+      return send(res, 200, { ok: true, coins: me.coins, effects: me.effects, bought: item.name });
     }
     if (p === '/api/effects/airdrop' && req.method === 'POST') {
       if (needAuth()) return;
       const target = userByCode(body.toCode);
       if (!target || !me.friends.includes(target.username)) return fail(res, 403, '先加好友哦');
-      const item = (me.effects || []).find((e) => e.id === body.effectId && e.count > 0);
-      if (!item) return fail(res, 404, '背包里没有这个特效');
-      item.count -= 1;
-      const theirs = (target.effects || (target.effects = [])).find((e) => e.name === item.name);
-      if (theirs) theirs.count += 1;
-      else target.effects.push({ id: crypto.randomUUID(), name: item.name, count: 1 });
+      // 多种特效重合叠加发送：effectIds 数组（兼容旧单发 effectId）
+      const ids = Array.isArray(body.effectIds) && body.effectIds.length ? body.effectIds : [body.effectId];
+      if (ids.length > 8) return fail(res, 400, '一次最多叠加 8 种特效');
+      const items = [];
+      const need = {};
+      for (const id of ids) need[id] = (need[id] || 0) + 1;
+      for (const [id, n] of Object.entries(need)) {
+        const item = (me.effects || []).find((e) => e.id === id && e.count >= n);
+        if (!item) return fail(res, 404, '背包里特效不够，刷新看看');
+        items.push({ item, n });
+      }
+      const names = [];
+      for (const { item, n } of items) {
+        item.count -= n;
+        for (let i = 0; i < n; i++) { grantEffectByName(target, item.name); names.push(item.name); }
+      }
       db.messages.push({ id: crypto.randomUUID(), from: me.username, to: target.username, type: 'airdrop',
-        text: `${me.nickname} 隔空投送了特效「${item.name}」给你`, at: Date.now() });
+        effects: names,
+        text: names.length > 1
+          ? `${me.nickname} 隔空投送了叠加特效「${names.join(' + ')}」给你`
+          : `${me.nickname} 隔空投送了特效「${names[0]}」给你`, at: Date.now() });
       save();
-      return send(res, 200, { ok: true, effects: me.effects });
+      return send(res, 200, { ok: true, effects: me.effects, sent: names });
+    }
+
+
+
+    // 群聊打卡：多人创建群打卡、成员每日打卡、没打卡自动提醒（客户端轮询状态）
+    if (p === '/api/rooms/checkin/create' && req.method === 'POST') {
+      if (needAuth()) return;
+      const room = db.rooms[body.roomId];
+      if (!room || !room.members.includes(me.username)) return fail(res, 404, '找不到这个房间');
+      db.groupCheckins = db.groupCheckins || {};
+      if (!db.groupCheckins[room.id]) {
+        db.groupCheckins[room.id] = { title: String(body.title || '每日练习打卡').slice(0, 40),
+          createdBy: me.username, createdAt: Date.now(), days: {} };
+      }
+      save();
+      return send(res, 200, { ok: true, groupCheckin: db.groupCheckins[room.id] });
+    }
+    if (p === '/api/rooms/checkin' && req.method === 'POST') {
+      if (needAuth()) return;
+      const room = db.rooms[body.roomId];
+      if (!room || !room.members.includes(me.username)) return fail(res, 404, '找不到这个房间');
+      db.groupCheckins = db.groupCheckins || {};
+      const gc = db.groupCheckins[room.id];
+      if (!gc) return fail(res, 404, '这个群还没创建打卡，先点创建群打卡');
+      const day = gc.days[today()] || (gc.days[today()] = []);
+      if (!day.includes(me.username)) day.push(me.username);
+      earnCoins(me, 5, 'checkin');
+      save();
+      return send(res, 200, { ok: true, checked: day, coins: ensureCoins(me) });
+    }
+    if (p === '/api/rooms/checkin/status' && req.method === 'GET') {
+      if (needAuth()) return;
+      const rooms = Object.values(db.rooms).filter((r) => r.members.includes(me.username));
+      const list = rooms.map((r) => {
+        const gc = (db.groupCheckins || {})[r.id];
+        if (!gc) return { roomId: r.id, roomName: r.name, hasCheckin: false };
+        const day = gc.days[today()] || [];
+        return { roomId: r.id, roomName: r.name, hasCheckin: true, title: gc.title,
+          checked: day, unchecked: r.members.filter((m) => !day.includes(m)),
+          iChecked: day.includes(me.username),
+          members: r.members.map((m) => ({ username: m, nickname: (db.users[m] || {}).nickname || m, checked: day.includes(m) })) };
+      });
+      return send(res, 200, { ok: true, list });
+    }
+
+    // 隔空投送全局收件：朋友在 APP 任意窗口都能收到并播放
+    if (p === '/api/effects/inbox' && req.method === 'GET') {
+      if (needAuth()) return;
+      const since = Number(url.searchParams.get('since') || 0);
+      const events = db.messages
+        .filter((m) => m.to === me.username && m.type === 'airdrop' && m.at > since)
+        .slice(-20)
+        .map((m) => ({ id: m.id, from: m.from, effects: m.effects || [], text: m.text, at: m.at }));
+      return send(res, 200, { ok: true, events, coins: ensureCoins(me) });
     }
 
     return fail(res, 404, '接口不存在');
