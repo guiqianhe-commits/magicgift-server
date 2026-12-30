@@ -597,26 +597,63 @@ const server = http.createServer(async (req, res) => {
     const ocExpire = (proj) => {
       if (proj.status === 'open' && proj.endsAt && Date.now() > proj.endsAt) { proj.status = 'dissolved'; proj.dissolvedAt = proj.endsAt; save(); }
     };
+    // 房间密钥（1.0.12）：主持人通过设卡后发密钥，每人一把、绑定账户、一人一用；
+    // 他人输入同一密钥进不了。密钥只回给本人（myMember.roomKey），主持也看不到别人的。
+    const ocIssueKey = (proj, m) => {
+      if (m.roomKey && !m.keyUsed) return m.roomKey;
+      let key;
+      do { key = 'KEY-' + Array.from({ length: 8 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join(''); }
+      while (Object.values(ocProjects()).some((x) => (x.members || []).some((y) => y.roomKey === key)));
+      m.roomKey = key; m.keyUsed = false; m.entered = false; m.keyIssuedAt = Date.now();
+      return key;
+    };
+    // 旧企划（密钥流程上线前创建）已有成员不锁门：补发密钥并视为已进入、已认领
+    const ocEnsureLegacy = (proj) => {
+      if (proj.keyFlow) return;
+      let changed = false;
+      (proj.members || []).forEach((m) => {
+        if (m.status === 'approved' && !m.roomKey) {
+          ocIssueKey(proj, m); m.keyUsed = true; m.entered = true;
+          m.identity = m.identity || m.ocName || ''; m.claimed = true; changed = true;
+        }
+      });
+      proj.keyFlow = true;
+      if (changed) save();
+    };
     const ocView = (proj, viewer) => {
-      ocExpire(proj);
+      ocExpire(proj); ocEnsureLegacy(proj);
       const role = ocRole(proj, viewer);
       const now = Date.now();
+      const meMember = (proj.members || []).find((m) => m.username === viewer) || null;
+      // 没用密钥进房前看不到房间内部（状态/数值/日志/别人设卡）；主持/副主持要审核，可看
+      const canSeeRoom = role === 'host' || role === 'cohost' || !!(meMember && meMember.entered);
       return {
         id: proj.id, code: proj.code, name: proj.name, type: proj.type, worldview: proj.worldview,
         background: proj.background, needReview: !!proj.needReview, status: proj.status,
         host: proj.host, coHosts: proj.coHosts || [], myRole: role,
         createdAt: proj.createdAt, endsAt: proj.endsAt || null, days: proj.days || 0,
-        announcement: proj.announcement || '', state: proj.state || {},
-        stats: proj.stats || {}, schedule: proj.schedule || [], timeline: proj.timeline || [],
-        checkins: proj.checkins || {}, log: (proj.log || []).slice(-200),
+        announcement: proj.announcement || '',
+        state: canSeeRoom ? (proj.state || {}) : {},
+        stats: canSeeRoom ? (proj.stats || {}) : {},
+        rules: proj.rules || {},
+        schedule: proj.schedule || [], timeline: proj.timeline || [],
+        checkins: proj.checkins || {}, log: canSeeRoom ? (proj.log || []).slice(-200) : [],
+        myMember: meMember ? {
+          status: meMember.status, ocName: meMember.ocName || '',
+          entered: !!meMember.entered, claimed: !!meMember.claimed,
+          identity: meMember.identity || '', identityRole: meMember.identityRole || '',
+          roomKey: (!meMember.keyUsed && meMember.status === 'approved') ? (meMember.roomKey || '') : '',
+        } : null,
         members: (proj.members || []).map((m) => {
           const revealed = !m.secretRole || (m.revealAt && now >= m.revealAt);
           const canSeeSecret = revealed || role === 'host' || role === 'cohost' || m.username === viewer;
           return {
             username: m.username, nickname: (db.users[m.username] || {}).nickname || m.username,
             ocName: m.ocName, status: m.status, joinedAt: m.joinedAt,
-            cardText: (role || m.username === viewer) ? (m.cardText || '') : '',
-            cardImage: (role || m.username === viewer) ? (m.cardImage || '') : '',
+            entered: !!m.entered, claimed: !!m.claimed,
+            identity: m.identity || '', identityRole: m.identityRole || '',
+            cardText: (canSeeRoom || m.username === viewer) ? (m.cardText || '') : '',
+            cardImage: (canSeeRoom || m.username === viewer) ? (m.cardImage || '') : '',
             secretRole: canSeeSecret ? (m.secretRole || '') : '？？？（未到时间线）',
             revealAt: m.revealAt || null, revealed: !!revealed,
           };
@@ -649,8 +686,9 @@ const server = http.createServer(async (req, res) => {
         members: [{ username: me.username, ocName: String(body.ocName || '').slice(0, 30), status: 'approved', cardText: '', cardImage: '', joinedAt: Date.now() }],
         status: 'open', days, createdAt: Date.now(),
         endsAt: days ? Date.now() + days * 86400000 : null,
-        announcement: '', state: {}, stats: {}, schedule: [], timeline: [], checkins: {}, log: [],
+        announcement: '', state: {}, stats: {}, rules: {}, schedule: [], timeline: [], checkins: {}, log: [], keyFlow: true,
       };
+      ocIssueKey(proj, proj.members[0]);
       ocLog(proj, me.nickname + ' 创建了企划「' + proj.name + '」（' + proj.worldview + '）');
       ocProjects()[proj.id] = proj; save();
       return send(res, 200, { ok: true, project: ocView(proj, me.username) });
@@ -666,11 +704,14 @@ const server = http.createServer(async (req, res) => {
       const hall = Object.values(ocProjects())
         .filter((x) => { ocExpire(x); return x.status === 'open' && x.recruiting !== false; })
         .sort((a, b) => b.createdAt - a.createdAt).slice(0, 50)
-        .map((x) => ({ id: x.id, code: x.code, name: x.name, type: x.type, worldview: x.worldview,
-          background: String(x.background || '').slice(0, 120), needReview: !!x.needReview,
+        .map((x) => { ocEnsureLegacy(x);
+          const mm = (x.members || []).find((m) => m.username === me.username);
+          return { id: x.id, code: x.code, name: x.name, type: x.type, worldview: x.worldview,
+          background: String(x.background || '').slice(0, 2000), needReview: !!x.needReview,
           hostName: (db.users[x.host] || {}).nickname || x.host,
           memberCount: (x.members || []).filter((m) => m.status === 'approved').length,
-          endsAt: x.endsAt || null, createdAt: x.createdAt }));
+          myStatus: mm ? mm.status : null, myEntered: !!(mm && mm.entered),
+          endsAt: x.endsAt || null, createdAt: x.createdAt }; });
       return send(res, 200, { ok: true, projects: mine, hall });
     }
     if (p === '/api/oc/projects/join' && req.method === 'POST') {
@@ -689,7 +730,10 @@ const server = http.createServer(async (req, res) => {
       m.ocName = String(body.ocName || m.ocName || '').slice(0, 30);
       m.cardText = String(body.cardText || '').slice(0, 1000);
       if (img) m.cardImage = img;
-      m.status = (proj.needReview && proj.host !== me.username && !(proj.coHosts || []).includes(me.username)) ? 'pending' : 'approved';
+      if (m.status !== 'approved') {
+        m.status = (proj.needReview && proj.host !== me.username && !(proj.coHosts || []).includes(me.username)) ? 'pending' : 'approved';
+        if (m.status === 'approved') ocIssueKey(proj, m);
+      }
       ocLog(proj, me.nickname + ' 以 OC「' + (m.ocName || '未命名') + '」' + (m.status === 'pending' ? '投递设卡，等待审核' : '加入企划'));
       save();
       return send(res, 200, { ok: true, project: ocView(proj, me.username), status: m.status });
@@ -702,7 +746,44 @@ const server = http.createServer(async (req, res) => {
       const m = (proj.members || []).find((x) => x.username === body.username);
       if (!m) return fail(res, 404, '找不到这个成员');
       m.status = body.approve ? 'approved' : 'rejected';
+      if (body.approve) ocIssueKey(proj, m);
+      else { m.roomKey = ''; m.keyUsed = false; m.entered = false; m.claimed = false; }
       ocLog(proj, me.nickname + (body.approve ? ' 通过了 ' : ' 未通过 ') + ((db.users[m.username] || {}).nickname || m.username) + ' 的设卡审核');
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username) });
+    }
+    // 用房间密钥进入：密钥绑定账户一人一用，他人输入同一密钥进不了
+    if (p === '/api/oc/projects/enter' && req.method === 'POST') {
+      if (needAuth()) return;
+      const key = String(body.key || '').trim().toUpperCase();
+      if (!key) return fail(res, 400, '先输入房间密钥');
+      let proj = null, member = null;
+      for (const x of Object.values(ocProjects())) {
+        ocEnsureLegacy(x);
+        const m = (x.members || []).find((y) => y.roomKey && y.roomKey === key);
+        if (m) { proj = x; member = m; break; }
+      }
+      if (!proj) return fail(res, 404, '密钥不对，检查一下再输入（主持人通过你的设卡后，密钥会出现在「我的企划」里）');
+      if (member.username !== me.username) return fail(res, 403, '这把密钥是别人的，一人一用、绑定账户，你输入同一密钥也进不了这个房间');
+      ocExpire(proj);
+      if (proj.status !== 'open') return fail(res, 400, '这个企划已经解散了，可以在以往企划里回看');
+      if (member.status !== 'approved') return fail(res, 403, '你的设卡还没通过主持人审核');
+      if (member.keyUsed || member.entered) return fail(res, 400, '这把密钥已经用过了，你已经在房间里啦，从「我的企划」打开就行');
+      member.entered = true; member.keyUsed = true; member.enteredAt = Date.now();
+      ocLog(proj, me.nickname + ' 用房间密钥进入房间');
+      save();
+      return send(res, 200, { ok: true, project: ocView(proj, me.username), needClaim: !member.claimed });
+    }
+    // 进入后认领身份
+    if (p === '/api/oc/projects/claim' && req.method === 'POST') {
+      if (needAuth()) return;
+      const proj = ocFind(body); if (!proj) return fail(res, 404, '找不到这个企划');
+      const m = (proj.members || []).find((x) => x.username === me.username);
+      if (!m || !m.entered) return fail(res, 403, '先用房间密钥进入房间，再认领身份');
+      m.identity = String(body.identity || m.ocName || me.nickname).slice(0, 30);
+      m.identityRole = String(body.identityRole || '').slice(0, 30);
+      m.claimed = true;
+      ocLog(proj, me.nickname + ' 认领身份：「' + m.identity + '」' + (m.identityRole ? '（' + m.identityRole + '）' : ''));
       save();
       return send(res, 200, { ok: true, project: ocView(proj, me.username) });
     }
@@ -751,6 +832,24 @@ const server = http.createServer(async (req, res) => {
         if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以改时间线');
         proj.timeline = (Array.isArray(body.timeline) ? body.timeline : []).slice(0, 100)
           .map((x) => ({ date: String(x.date || '').slice(0, 10), title: String(x.title || '').slice(0, 80) }));
+      } else if (act === 'rules') {
+        // 主持人所定规则 + Excel 节点数值表（触发节点影响血量/幸运等）
+        if (role !== 'host' && role !== 'cohost') return fail(res, 403, '只有主持人/副主持可以定游戏规则和节点数值表');
+        const r = (body.rules && typeof body.rules === 'object') ? body.rules : {};
+        if (JSON.stringify(r).length > 60000) return fail(res, 400, '规则表太大了');
+        const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(-9999, Math.min(9999, n)) : d; };
+        const d = (r.dice && typeof r.dice === 'object') ? r.dice : {};
+        proj.rules = {
+          dice: { failHp: num(d.failHp, -10), critCoins: num(d.critCoins, 30),
+            luckThreshold: num(d.luckThreshold, 50), luckBonus: num(d.luckBonus, 5) },
+          nodes: (Array.isArray(r.nodes) ? r.nodes : []).slice(0, 100).map((n) => ({
+            tile: String(n.tile == null ? '' : n.tile).slice(0, 30),
+            name: String(n.name || '').slice(0, 30), text: String(n.text || '').slice(0, 120),
+            hp: num(n.hp, 0), mp: num(n.mp, 0), coins: num(n.coins, 0),
+            atk: num(n.atk, 0), def: num(n.def, 0), luck: num(n.luck, 0),
+          })),
+        };
+        ocLog(proj, '主持人更新了游戏规则/节点数值表（' + proj.rules.nodes.length + ' 个节点）');
       } else if (act === 'dissolve') {
         if (role !== 'host') return fail(res, 403, '只有主持人可以解散企划');
         proj.status = 'dissolved'; proj.dissolvedAt = Date.now();
@@ -767,6 +866,11 @@ const server = http.createServer(async (req, res) => {
       if (proj.status !== 'open') return fail(res, 400, '企划已解散，不能再进行游戏');
       const role = ocRole(proj, me.username);
       if (!role) return fail(res, 403, '你不在这个企划里（或设卡还没通过审核）');
+      const myM = (proj.members || []).find((m) => m.username === me.username);
+      if (body.state || body.logText) {
+        if (!myM || !myM.entered) return fail(res, 403, '先在出游吧OC输入你的房间密钥进入房间，再开始游玩');
+        if (!myM.claimed) return fail(res, 403, '先进房间认领你的身份，再开始游玩');
+      }
       if (body.state && typeof body.state === 'object') {
         const raw = JSON.stringify(body.state);
         if (raw.length > 60000) return fail(res, 400, '游戏状态太大了');
@@ -775,7 +879,13 @@ const server = http.createServer(async (req, res) => {
       if (body.stats && typeof body.stats === 'object') {
         const raw = JSON.stringify(body.stats);
         if (raw.length > 60000) return fail(res, 400, '数值表太大了');
-        proj.stats = body.stats;
+        if (role === 'host' || role === 'cohost') proj.stats = body.stats;
+        else {
+          // 普通成员只能改自己的数值（掷骰/事件影响自己），不能改别人
+          if (!myM || !myM.entered) return fail(res, 403, '先用房间密钥进入房间');
+          proj.stats = proj.stats || {};
+          if (body.stats[me.username]) proj.stats[me.username] = body.stats[me.username];
+        }
       }
       if (body.logText) ocLog(proj, body.logText);
       save();
