@@ -14,15 +14,17 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {}, ocProjects: {} };
+let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {}, ocProjects: {}, feedback: [] };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (_) {}
 let saveTimer = null;
 function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const tmp = DB_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db));
-    fs.renameSync(tmp, DB_FILE);
+    try {
+      const tmp = DB_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(db));
+      fs.renameSync(tmp, DB_FILE);
+    } catch (e) { console.error('保存数据失败', e.message); }
   }, 50);
 }
 
@@ -55,10 +57,21 @@ function verifyPassword(password, stored) {
 }
 const normCode = (c) => String(c || '').trim().toUpperCase().replace(/^F-?/, 'F-');
 const userByCode = (code) => Object.values(db.users).find((u) => u.friendCode === normCode(code));
+const presenceOf=(u)=>{const online=!!u.lastSeenAt&&Date.now()-u.lastSeenAt<90000&&u.status!=='invisible';
+ return {online,status:online?(u.status||'online'):'offline',statusText:u.statusText||'',lastSeenAt:u.lastSeenAt||0};};
 function publicUser(u) {
   return { username: u.username, nickname: u.nickname, friendCode: u.friendCode,
-    hasEntryPassword: !!u.entryPasswordHash, createdAt: u.createdAt };
+    hasEntryPassword: !!u.entryPasswordHash, createdAt: u.createdAt,
+    avatar:u.avatar||'',city:u.city||'',shareWeather:!!u.shareWeather,
+    weather:u.weather||null,...presenceOf(u) };
 }
+function friendBrief(u,me){
+ const unread=db.messages.filter(m=>m.from===u.username&&m.to===me.username&&!m.readAt).length;
+ return {username:u.username,nickname:u.nickname,friendCode:u.friendCode,avatar:u.avatar||'',
+  unread,...presenceOf(u),
+  city:u.shareWeather?(u.city||''):'',weather:u.shareWeather?(u.weather||null):null};
+}
+const typingMap=new Map(); // username-> {to,at} 内存态，不落盘
 function issueToken(username) {
   const token = crypto.randomBytes(32).toString('hex');
   db.tokens[token] = { username, createdAt: Date.now() };
@@ -82,16 +95,32 @@ function send(res, status, obj) {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'X-Content-Type-Options':'nosniff','Cache-Control':'no-store','Referrer-Policy':'no-referrer',
   });
   res.end(body);
 }
 const fail = (res, status, message, extra) => send(res, status, Object.assign({ ok: false, message }, extra));
 function readBody(req) {
   return new Promise((resolve) => {
-    let raw = '';
-    req.on('data', (c) => { raw += c; if (raw.length > 3e6) req.destroy(); });
-    req.on('end', () => { try { resolve(JSON.parse(raw || '{}')); } catch (_) { resolve({}); } });
+    let raw = '', tooBig = false, done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    req.on('data', (c) => {
+      if (tooBig) return;
+      raw += c;
+      if (raw.length > 3e6) { tooBig = true; raw = ''; }
+    });
+    req.on('end', () => {
+      if (tooBig) return finish({});
+      try { finish(JSON.parse(raw || '{}')); } catch (_) { finish({}); }
+    });
+    req.on('error', () => finish({}));
   });
+}
+// Render 等托管在反向代理后面，socket 地址是代理的、全站共用，
+// 限流按它算会全站互相锁；优先取 X-Forwarded-For 第一个真实 IP
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || req.socket.remoteAddress || '?';
 }
 function authUser(req) {
   const m = /^Bearer\s+(.+)$/.exec(req.headers.authorization || '');
@@ -100,6 +129,17 @@ function authUser(req) {
   return session ? db.users[session.username] || null : null;
 }
 const today = () => new Date().toISOString().slice(0, 10);
+
+// APP 自动检查更新：团团维护新版时改 app-version.json（版本号/更新说明/下载地址）
+// 并随服务器一起重新部署；也可用环境变量临时覆盖。客户端打开时查 /app-version。
+function appVersionInfo() {
+  let info = { latestVersion: '1.0.13', notes: '', downloadUrl: '', publishedAt: '' };
+  try { info = Object.assign(info, JSON.parse(fs.readFileSync(path.join(__dirname, 'app-version.json'), 'utf8'))); } catch (_) {}
+  if (process.env.APP_LATEST_VERSION) info.latestVersion = process.env.APP_LATEST_VERSION;
+  if (process.env.APP_UPDATE_NOTES) info.notes = process.env.APP_UPDATE_NOTES;
+  if (process.env.APP_DOWNLOAD_URL) info.downloadUrl = process.env.APP_DOWNLOAD_URL;
+  return info;
+}
 
 const EFFECT_POOL = ['星星雨', '爱心泡泡', '彩虹桥', '雪花飘飘', '烟花绽放', '萤火虫', '樱花雨', '金币雨'];
 function grantEffect(user) {
@@ -148,21 +188,74 @@ function grantEffectByName(user, name) {
 }
 
 
+
+// ---------- 反馈板块：发送到固定邮箱 ----------
+// 固定收件邮箱（千鹤指定）。自动发邮件需配置邮件服务：
+// 在 Render 环境变量里设置 RESEND_API_KEY（Resend 邮件服务）和可选 FEEDBACK_FROM
+// （已验证域名发件地址，默认 onboarding@resend.dev 仅测试）。
+// 未配置时反馈只存服务器并如实返回 emailed:false，客户端会引导用邮件客户端发送，绝不假装已发。
+const FEEDBACK_EMAIL = process.env.FEEDBACK_EMAIL || 'yumulin1120@gmail.com';
+async function emailFeedback(fb) {
+  const key = process.env.RESEND_API_KEY;
+  if (!key) return { emailed: false, reason: '邮件服务未配置（服务器缺 RESEND_API_KEY）' };
+  try {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: process.env.FEEDBACK_FROM || 'Magicgift 反馈 <onboarding@resend.dev>',
+        to: [FEEDBACK_EMAIL],
+        subject: '[Magicgift反馈] ' + fb.type,
+        text: '类型：' + fb.type + '\n内容：\n' + fb.content +
+          '\n\n联系方式：' + (fb.contact || '未填') +
+          '\n用户：' + (fb.username || '未登录') +
+          '\nAPP版本：' + (fb.appVersion || '未知') +
+          '\n时间：' + new Date(fb.at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }),
+      }),
+    });
+    if (!r.ok) return { emailed: false, reason: '邮件服务返回 HTTP ' + r.status };
+    return { emailed: true };
+  } catch (e) { return { emailed: false, reason: '邮件服务连接失败：' + e.message }; }
+}
+
 // ---------- 路由 ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 204, {});
   if (p === '/health') return send(res, 200, { ok: true, service: 'magicgift-server', users: Object.keys(db.users).length });
+  if ((p === '/app-version' || p === '/api/app-version') && req.method === 'GET') {
+    return send(res, 200, Object.assign({ ok: true, service: 'magicgift-server' }, appVersionInfo()));
+  }
   if (p === '/' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end('<h1>Magicgift 联机服务器</h1><p>运行中。用 Magicgift APP 登录注册即可联机。</p>');
   }
   const body = req.method === 'POST' ? await readBody(req) : {};
   const me = authUser(req);
+  if(me){me.lastSeenAt=Date.now();save();} // 在线心跳：任何已登录请求都刷新
   const needAuth = () => { if (!me) { fail(res, 401, '请先登录'); return true; } return false; };
 
   try {
+
+    // 反馈板块：用户选类型填内容，自动发送到固定邮箱；未配邮件服务则存服务器并如实说明
+    if ((p === '/api/feedback' || p === '/feedback') && req.method === 'POST') {
+      const type = String(body.type || '其他').slice(0, 30);
+      const content = String(body.content || '').trim().slice(0, 4000);
+      if (!content) return fail(res, 400, '反馈内容不能为空');
+      const recent = (db.feedback || []).filter((f) => Date.now() - f.at < 60000 && f.ip === clientIp(req));
+      if (recent.length >= 5) return fail(res, 429, '反馈太频繁了，歇一分钟再发');
+      const fb = { id: crypto.randomBytes(6).toString('hex'), type, content,
+        contact: String(body.contact || '').slice(0, 120),
+        username: me ? me.username : '', appVersion: String(body.appVersion || '').slice(0, 20),
+        ip: clientIp(req), at: Date.now(), emailed: false };
+      db.feedback = db.feedback || []; db.feedback.push(fb); save();
+      const r = await emailFeedback(fb);
+      fb.emailed = r.emailed; save();
+      return send(res, 200, { ok: true, stored: true, emailed: r.emailed, to: FEEDBACK_EMAIL,
+        message: r.emailed ? '反馈已发送到 ' + FEEDBACK_EMAIL
+          : '反馈已存到服务器，但邮件服务还没配置，暂时没能自动发到邮箱（' + r.reason + '）' });
+    }
     // 注册：用户名+密码，生成六位好友码（固定不变）
     if (p === '/api/register' && req.method === 'POST') {
       const username = String(body.username || '').trim();
@@ -189,7 +282,7 @@ const server = http.createServer(async (req, res) => {
     }
     // 换设备凭好友码接回空间：设了进入密码时光有好友码进不了
     if (p === '/api/recover' && req.method === 'POST') {
-      if (recoverRateLimited(req.socket.remoteAddress || '?')) {
+      if (recoverRateLimited(clientIp(req))) {
         return fail(res, 429, '找回尝试太多次了，休息 10 分钟再试');
       }
       const user = userByCode(body.friendCode);
@@ -231,6 +324,43 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, user: publicUser(me) });
     }
 
+    // 个人资料：头像照片（用户主动选才上传，只给好友看）、城市与天气分享（自愿）、在线状态
+    if (p === '/api/profile' && req.method === 'POST') {
+      if (needAuth()) return;
+      if (body.nickname!==undefined) me.nickname=String(body.nickname||me.nickname).slice(0,24)||me.nickname;
+      if (body.avatar!==undefined){
+        const av=String(body.avatar||'');
+        if(av&&(!/^data:image\/(png|jpe?g|webp|gif);base64,/.test(av)||av.length>300000))
+          return fail(res,400,'头像图片太大了，换一张小一点的（客户端会自动压缩）');
+        me.avatar=av;
+      }
+      if (body.city!==undefined) me.city=String(body.city||'').slice(0,30);
+      if (body.shareWeather!==undefined) me.shareWeather=!!body.shareWeather;
+      if (body.weather!==undefined) me.weather=body.weather?{
+        city:String(body.weather.city||me.city||'').slice(0,30),
+        temp:body.weather.temp==null?null:Number(body.weather.temp),
+        cond:String(body.weather.cond||'').slice(0,20),at:Date.now()}:null;
+      if (body.status!==undefined&&['online','busy','away','invisible'].includes(body.status)) me.status=body.status;
+      if (body.statusText!==undefined) me.statusText=String(body.statusText||'').slice(0,40);
+      me.lastSeenAt=Date.now(); save();
+      return send(res,200,{ok:true,user:publicUser(me)});
+    }
+    if (p === '/api/presence' && req.method === 'POST') {
+      if (needAuth()) return;
+      if (['online','busy','away','invisible'].includes(body.status)) me.status=body.status;
+      if (body.statusText!==undefined) me.statusText=String(body.statusText||'').slice(0,40);
+      if (body.weather&&me.shareWeather) me.weather={city:String(body.weather.city||me.city||'').slice(0,30),
+        temp:body.weather.temp==null?null:Number(body.weather.temp),cond:String(body.weather.cond||'').slice(0,20),at:Date.now()};
+      me.lastSeenAt=Date.now(); save();
+      return send(res,200,{ok:true,...presenceOf(me)});
+    }
+    if (p === '/api/typing' && req.method === 'POST') {
+      if (needAuth()) return;
+      const target=userByCode(body.toCode);
+      if(!target||!me.friends.includes(target.username)) return fail(res,403,'先加好友哦');
+      typingMap.set(me.username,{to:target.username,at:Date.now()});
+      return send(res,200,{ok:true});
+    }
     // 好友：凭好友码发申请 -> 对方接受 -> 双向好友
     if (p === '/api/friends/add' && req.method === 'POST') {
       if (needAuth()) return;
@@ -254,10 +384,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/friends' && req.method === 'GET') {
       if (needAuth()) return;
-      const brief = (u) => ({ username: u.username, nickname: u.nickname, friendCode: u.friendCode });
-      return send(res, 200, { ok: true,
-        friends: me.friends.map((n) => db.users[n]).filter(Boolean).map(brief),
-        pendingIn: me.pendingIn.map((n) => db.users[n]).filter(Boolean).map(brief) });
+      return send(res, 200, { ok: true, me: publicUser(me),
+        friends: me.friends.map((n) => db.users[n]).filter(Boolean).map(u=>friendBrief(u,me)),
+        pendingIn: me.pendingIn.map((n) => db.users[n]).filter(Boolean).map(u=>friendBrief(u,me)) });
     }
 
     // 聊天（文字）
@@ -292,16 +421,23 @@ const server = http.createServer(async (req, res) => {
       const list = db.messages.filter((m) =>
         (m.from === me.username && m.to === other.username) ||
         (m.from === other.username && m.to === me.username)).slice(-200);
-      return send(res, 200, { ok: true, messages: list });
+      let changed=false;
+      list.forEach(m=>{if(m.to===me.username&&!m.readAt){m.readAt=Date.now();changed=true;}});
+      if(changed)save();
+      const tp=typingMap.get(other.username);
+      return send(res, 200, { ok: true, messages: list, friend: friendBrief(other,me),
+        typing: !!(tp&&tp.to===me.username&&Date.now()-tp.at<6000) });
     }
 
     // 房间（共同养 OC 基础：房间码加入、成员、OC 文字设定共享）
     if (p === '/api/rooms' && req.method === 'POST') {
       if (needAuth()) return;
+      const invited=(Array.isArray(body.memberCodes)?body.memberCodes:[]).slice(0,50)
+        .map(c=>userByCode(c)).filter(u=>u&&me.friends.includes(u.username)).map(u=>u.username);
       const room = {
         id: crypto.randomUUID(), roomCode: newRoomCode(),
         name: String(body.name || '我们的 OC 小窝').slice(0, 30),
-        owner: me.username, members: [me.username],
+        owner: me.username, members: [...new Set([me.username,...invited])],
         oc: { name: '', note: '', mood: '' }, createdAt: Date.now(),
       };
       db.rooms[room.id] = room; save();
@@ -316,9 +452,21 @@ const server = http.createServer(async (req, res) => {
       save();
       return send(res, 200, { ok: true, room });
     }
+    if (p === '/api/rooms/invite' && req.method === 'POST') {
+      if (needAuth()) return;
+      const room=db.rooms[body.roomId];
+      if(!room||!room.members.includes(me.username)) return fail(res,404,'找不到这个房间');
+      const target=userByCode(body.friendCode);
+      if(!target||!me.friends.includes(target.username)) return fail(res,403,'只能拉自己的好友进群');
+      if(!room.members.includes(target.username)) room.members.push(target.username);
+      save(); return send(res,200,{ok:true,room});
+    }
     if (p === '/api/rooms' && req.method === 'GET') {
       if (needAuth()) return;
-      const rooms = Object.values(db.rooms).filter((r) => r.members.includes(me.username));
+      const rooms = Object.values(db.rooms).filter((r) => r.members.includes(me.username))
+        .map(r=>({...r,messages:undefined,memberDetails:r.members.map(n=>db.users[n]).filter(Boolean)
+          .map(u=>({username:u.username,nickname:u.nickname,avatar:u.avatar||'',...presenceOf(u)})),
+          unread:(r.messages||[]).filter(m=>m.from!==me.username&&!(m.readBy||[]).includes(me.username)).length}));
       return send(res, 200, { ok: true, rooms });
     }
     if (p === '/api/rooms/oc' && req.method === 'POST') {
@@ -400,9 +548,18 @@ const server = http.createServer(async (req, res) => {
       const room = db.rooms[body.roomId];
       const text = String(body.text || '').trim().slice(0, 2000);
       if (!room || !room.members.includes(me.username)) return fail(res, 404, '找不到这个房间');
-      if (!text) return fail(res, 400, '消息不能为空');
+      let attachment=null;
+      if(body.attachment&&body.attachment.dataUrl){
+        const dataUrl=String(body.attachment.dataUrl);
+        if(dataUrl.length>900000) return fail(res,400,'文件太大了，压缩到 600KB 以内再发');
+        if(!/^data:(image\/(png|jpe?g|webp|gif)|application\/|text\/)/.test(dataUrl)) return fail(res,400,'这个文件类型不能发');
+        attachment={name:String(body.attachment.name||'文件').slice(0,80),dataUrl,kind:dataUrl.startsWith('data:image/')?'image':'file'};
+      }
+      if(!text&&!attachment) return fail(res,400,'消息不能为空');
       const msg = { id: crypto.randomUUID(), roomId: room.id, from: me.username,
-        fromNickname: me.nickname, text, at: Date.now() };
+        fromNickname: me.nickname, avatar: me.avatar||'',
+        text: text||(attachment.kind==='image'?'[照片]':'[文件] '+attachment.name),
+        attachment, readBy:[me.username], at: Date.now() };
       (room.messages || (room.messages = [])).push(msg); save();
       return send(res, 200, { ok: true, message: msg });
     }
@@ -410,15 +567,24 @@ const server = http.createServer(async (req, res) => {
       if (needAuth()) return;
       const room = db.rooms[url.searchParams.get('roomId')];
       if (!room || !room.members.includes(me.username)) return fail(res, 404, '找不到这个房间');
-      return send(res, 200, { ok: true, messages: (room.messages || []).slice(-200) });
+      let changed=false;
+      (room.messages||[]).forEach(m=>{m.readBy=m.readBy||[];if(!m.readBy.includes(me.username)){m.readBy.push(me.username);changed=true;}});
+      if(changed)save();
+      return send(res, 200, { ok: true, messages: (room.messages || []).slice(-200),
+        memberDetails: room.members.map(n=>db.users[n]).filter(Boolean)
+          .map(u=>({username:u.username,nickname:u.nickname,avatar:u.avatar||'',...presenceOf(u)})) });
     }
     // 聊天背景与共屏主题（两人共享同一主题）
     if (p === '/api/chat-theme' && req.method === 'POST') {
       if (needAuth()) return;
       const target = userByCode(body.withCode);
-      if (!target) return fail(res, 404, '找不到对方');
+      if (!target||!me.friends.includes(target.username)) return fail(res, 403, '先加好友哦');
+      const bg=String(body.background||'');
+      if(bg&&!/^(linear-gradient\(|radial-gradient\(|#[0-9a-fA-F]{3,8}$|data:image\/(png|jpe?g|webp|gif);base64,)/.test(bg))
+        return fail(res,400,'壁纸格式不对');
+      if(bg.length>900000) return fail(res,400,'壁纸图片太大了，换一张小一点的');
       const theme = { name: String(body.theme || '').slice(0, 30),
-        background: String(body.background || '').slice(0, 100), setBy: me.nickname };
+        background: bg, setBy: me.nickname, at: Date.now() };
       (db.pairThemes || (db.pairThemes = {}))[pairKey(me.username, target.username)] = theme;
       save();
       return send(res, 200, { ok: true, theme });
@@ -426,7 +592,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/chat-theme' && req.method === 'GET') {
       if (needAuth()) return;
       const target = userByCode(url.searchParams.get('with'));
-      if (!target) return fail(res, 404, '找不到对方');
+      if (!target||!me.friends.includes(target.username)) return fail(res, 403, '先加好友哦');
       return send(res, 200, { ok: true, theme: (db.pairThemes || {})[pairKey(me.username, target.username)] || null });
     }
     // 明信片
@@ -566,8 +732,8 @@ const server = http.createServer(async (req, res) => {
       const gc = db.groupCheckins[room.id];
       if (!gc) return fail(res, 404, '这个群还没创建打卡，先点创建群打卡');
       const day = gc.days[today()] || (gc.days[today()] = []);
-      if (!day.includes(me.username)) day.push(me.username);
-      earnCoins(me, 5, 'checkin');
+      const already = day.includes(me.username);
+      if (!already) { day.push(me.username); earnCoins(me, 5, 'checkin'); }
       save();
       return send(res, 200, { ok: true, checked: day, coins: ensureCoins(me) });
     }
