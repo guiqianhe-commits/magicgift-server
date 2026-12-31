@@ -1,1 +1,6 @@
-{"downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest", "latestVersion": "1.0.13", "notes": "秀场导入链接自动抓包无需跳转、照片直接在APP内显示封面真照片点开图集、多套拼图自动裁剪、根据颜色查找小模块色轮挪入、历史拉条选时间；通讯录与OC通讯录分开、好友在线/天气/壁纸/头像、OC配音多语言、反馈与自动检查更新。", "publishedAt": "2026-12-31"}
+{
+  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest",
+  "latestVersion": "1.0.14",
+  "notes": "配音内置翻译器多线路、试听音色、导入视频/链接分析音色、转页面停声；删通讯录大按钮改消息提示、删与OC聊天；拉门点外关闭不弹回；历史拉杆按国家/全部地区总览；UX不透明、界面占满；绘画辅助新增资源链接。",
+  "publishedAt": "2026-12-31"
+}
