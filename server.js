@@ -223,7 +223,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 204, {});
-  if (p === '/health') return send(res, 200, { ok: true, service: 'magicgift-server', users: Object.keys(db.users).length });
+  if (p === '/health') return send(res, 200, { ok: true, service: 'magicgift-server', users: Object.keys(db.users).length, persistent: !!process.env.DATA_DIR, version: appVersionInfo().latestVersion });
   if ((p === '/app-version' || p === '/api/app-version') && req.method === 'GET') {
     return send(res, 200, Object.assign({ ok: true, service: 'magicgift-server' }, appVersionInfo()));
   }

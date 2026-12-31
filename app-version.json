@@ -1,6 +1,6 @@
 {
   "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest",
-  "latestVersion": "1.0.16",
-  "notes": "OC配音界面平铺占满、不用先添加OC直接调音、韩语在线音色听不到/下载不了修复（播放器兜底+保存窗口导出）、WebAudio实时调音。",
+  "latestVersion": "1.0.17",
+  "notes": "网络体检与主进程联网重试、账号保险箱覆盖更新不丢且服务器被清自动接回原好友码、调音拉杆即时试听两边同步、配音导演台（场景/我的模板、情绪曲线、停顿呼吸、语气词、多角色、批量）、调音细项更自然、屏幕缩放响应式平铺。",
   "publishedAt": "2026-12-31"
 }
