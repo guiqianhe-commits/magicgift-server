@@ -1,6 +1,6 @@
 {
   "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest",
-  "latestVersion": "1.0.15",
-  "notes": "登录直接进主页面、侧拉不弹回、我的状态挪入我的、OC配音在线自然音色与链接分析、翻译微软线路、语音条导出MP3、悬浮窗脱离APP漂浮桌面选窗口/桌面框选。",
+  "latestVersion": "1.0.16",
+  "notes": "OC配音界面平铺占满、不用先添加OC直接调音、韩语在线音色听不到/下载不了修复（播放器兜底+保存窗口导出）、WebAudio实时调音。",
   "publishedAt": "2026-12-31"
 }
