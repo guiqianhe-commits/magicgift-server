@@ -1,6 +1,6 @@
 {
   "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest",
-  "latestVersion": "1.0.14",
-  "notes": "配音内置翻译器多线路、试听音色、导入视频/链接分析音色、转页面停声；删通讯录大按钮改消息提示、删与OC聊天；拉门点外关闭不弹回；历史拉杆按国家/全部地区总览；UX不透明、界面占满；绘画辅助新增资源链接。",
+  "latestVersion": "1.0.15",
+  "notes": "登录直接进主页面、侧拉不弹回、我的状态挪入我的、OC配音在线自然音色与链接分析、翻译微软线路、语音条导出MP3、悬浮窗脱离APP漂浮桌面选窗口/桌面框选。",
   "publishedAt": "2026-12-31"
 }
