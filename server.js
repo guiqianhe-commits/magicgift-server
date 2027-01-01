@@ -1,5 +1,5 @@
 // Magicgift 独立联机服务器（不依托 Muse）
-// 零外部依赖：Node >= 18 内置 http/crypto/fs 即可运行。
+// Node >= 18；本地文件存储零依赖，Neon 存储需 pg 驱动（package.json）。
 // 数据存单个 JSON 文件（DATA_DIR/db.json），写入走临时文件+重命名防损坏。
 // 底层规则：本服务器不接收、不存储用户图片，不溶图、不开源用户内容；
 // 聊天/房间只存文字。导出/分享原图必须用户在客户端明确勾选（客户端职责）。
@@ -12,20 +12,52 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// ===== Neon 持久存储（2027-01-01 准备，先不部署，等千鹤注册好再启用）=====
+// Render 免费档无持久磁盘，重新部署/重启就清账号。设了 DATABASE_URL（Neon 免费
+// Postgres 连接串）后，整份 db JSON 存 Neon 的 magicgift_kv 表一行，服务器怎么
+// 更新重启账号/好友/聊天都在；没设时照旧存本地文件，本地测试不受影响。
+// 连接串只放 Render 环境变量，绝不写进代码/仓库。启用步骤见 NEON-迁移说明.md。
+const DATABASE_URL = process.env.DATABASE_URL || '';
+let pgPool = null;
+if (DATABASE_URL) {
+  try { const { Pool } = require('pg'); pgPool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 3 }); }
+  catch (e) { console.error('pg 驱动没装好，退回本地文件存储：', e.message); }
+}
+if (!pgPool) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 let db = { users: {}, tokens: {}, rooms: {}, messages: [], checkins: {}, postcards: [], games: [], pairThemes: {}, groupCheckins: {}, ocProjects: {}, feedback: [] };
-try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (_) {}
-let saveTimer = null;
+if (!pgPool) { try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (_) {} }
+let saveTimer = null, pgSaving = false, pgDirty = false;
+async function pgSaveNow() {
+  if (pgSaving) { pgDirty = true; return; }
+  pgSaving = true;
+  try {
+    await pgPool.query(
+      'INSERT INTO magicgift_kv (id, data, updated_at) VALUES (1, $1::jsonb, now()) ' +
+      'ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
+      [JSON.stringify(db)]);
+  } catch (e) { console.error('保存到 Neon 失败', e.message); }
+  pgSaving = false;
+  if (pgDirty) { pgDirty = false; pgSaveNow(); }
+}
 function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
+    if (pgPool) { pgSaveNow(); return; }
     try {
       const tmp = DB_FILE + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify(db));
       fs.renameSync(tmp, DB_FILE);
     } catch (e) { console.error('保存数据失败', e.message); }
   }, 50);
+}
+async function initStorage() {
+  if (!pgPool) return 'file';
+  await pgPool.query('CREATE TABLE IF NOT EXISTS magicgift_kv (id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
+  const r = await pgPool.query('SELECT data FROM magicgift_kv WHERE id = 1');
+  if (r.rows.length && r.rows[0].data) db = Object.assign(db, r.rows[0].data);
+  else await pgSaveNow(); // 首次启用：把当前（空）库写入，之后以 Neon 为准
+  return 'neon';
 }
 
 // ---------- 工具 ----------
@@ -138,6 +170,8 @@ function appVersionInfo() {
   if (process.env.APP_LATEST_VERSION) info.latestVersion = process.env.APP_LATEST_VERSION;
   if (process.env.APP_UPDATE_NOTES) info.notes = process.env.APP_UPDATE_NOTES;
   if (process.env.APP_DOWNLOAD_URL) info.downloadUrl = process.env.APP_DOWNLOAD_URL;
+  if (process.env.APP_DOWNLOAD_SHA256) info.sha256 = process.env.APP_DOWNLOAD_SHA256;
+  if (process.env.APP_DOWNLOAD_SIZE) info.size = Number(process.env.APP_DOWNLOAD_SIZE);
   return info;
 }
 
@@ -223,7 +257,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 204, {});
-  if (p === '/health') return send(res, 200, { ok: true, service: 'magicgift-server', users: Object.keys(db.users).length, persistent: !!process.env.DATA_DIR, version: appVersionInfo().latestVersion });
+  if (p === '/health') return send(res, 200, { ok: true, service: 'magicgift-server', users: Object.keys(db.users).length, persistent: !!(DATABASE_URL || process.env.DATA_DIR), storage: pgPool ? 'neon' : 'file', version: appVersionInfo().latestVersion });
   if ((p === '/app-version' || p === '/api/app-version') && req.method === 'GET') {
     return send(res, 200, Object.assign({ ok: true, service: 'magicgift-server' }, appVersionInfo()));
   }
@@ -1076,4 +1110,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => console.log(`Magicgift server listening on :${PORT}, data: ${DB_FILE}`));
+initStorage().then((storage) => {
+  server.listen(PORT, () => console.log(`Magicgift server listening on :${PORT}, storage: ${storage}, users: ${Object.keys(db.users).length}`));
+}).catch((e) => { console.error('存储初始化失败，不启动以免覆盖数据：', e.message); process.exit(1); });

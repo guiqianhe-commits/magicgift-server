@@ -1,6 +1,8 @@
 {
-  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/latest",
-  "latestVersion": "1.0.17",
-  "notes": "网络体检与主进程联网重试、账号保险箱覆盖更新不丢且服务器被清自动接回原好友码、调音拉杆即时试听两边同步、配音导演台（场景/我的模板、情绪曲线、停顿呼吸、语气词、多角色、批量）、调音细项更自然、屏幕缩放响应式平铺。",
-  "publishedAt": "2026-12-31"
+  "latestVersion": "1.0.20",
+  "notes": "APP 内一键更新：打开自动检查、自动下载，下完点「立即重启更新」覆盖好，不用再下载很多安装包；登录和本地数据保留。大更新赠送 20 个隔空投送特效。",
+  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/download/v1.0.20/Magicgift-Setup-1.0.20.exe",
+  "sha256": "ada39f9f0d16dc21bc7e917634ffebf4e7175b6756b50c9f9c060407c19b6c3d",
+  "size": 99542506,
+  "publishedAt": "2027-01-01"
 }

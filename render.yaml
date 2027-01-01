@@ -1,16 +1,17 @@
-# Render 免费托管一键部署配置（Blueprint）
-# 用法：把本目录推到 GitHub 后，在 Render 选 New → Blueprint 连接仓库即可；
-# 或手动 New → Web Service，Build Command 留空，Start Command 填 node server.js。
+# Render 免费托管配置
+# 2027-01-01 Neon 准备：buildCommand 改为装 pg 驱动；DATABASE_URL 在 Render
+# 后台手动填 Neon 连接串（sync: false 不进仓库）。没填时照旧本地文件存储。
+# 警告：改这个文件并重新部署会清掉当前免费档里的账号，启用前先看 NEON-迁移说明.md。
 services:
   - type: web
     name: magicgift-server
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install --omit=dev
     startCommand: node server.js
     healthCheckPath: /health
     envVars:
       - key: NODE_VERSION
         value: "20"
-      # DATA_DIR 不设置时数据存 ./data；Render 免费档没有持久磁盘，
-      # 服务重启/重新部署后 data 会清空（账户、好友、聊天都会丢），见部署说明。
+      - key: DATABASE_URL
+        sync: false

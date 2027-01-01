@@ -2,8 +2,16 @@
   "name": "magicgift-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Magicgift 独立联机服务器（零依赖 Node）",
+  "description": "Magicgift 独立联机服务器（Neon 持久存储可选）",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node test.js" },
-  "engines": { "node": ">=18" }
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
 }
