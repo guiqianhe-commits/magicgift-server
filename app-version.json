@@ -1,8 +1,8 @@
 {
-  "latestVersion": "1.0.28",
-  "notes": "Magicgift v1.0.28 更新。",
-  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/download/v1.0.28/Magicgift-Setup-1.0.28.exe",
-  "sha256": "39a473e099351845ebabdf8096d884bd6f1d20e7d792d8d0fc6715a7f1e67e51",
-  "size": 99633096,
+  "latestVersion": "1.0.30",
+  "notes": "Magicgift v1.0.30 更新。",
+  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/download/v1.0.30/Magicgift-Setup-1.0.30.exe",
+  "sha256": "3659202f3186954e49c50b6af6ad5764d6f6863d5982e0fa58b785186e44369c",
+  "size": 112654781,
   "publishedAt": "2027-01-02"
 }
