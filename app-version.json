@@ -1,8 +1,8 @@
 {
-  "latestVersion": "1.0.20",
-  "notes": "APP 内一键更新：打开自动检查、自动下载，下完点「立即重启更新」覆盖好，不用再下载很多安装包；登录和本地数据保留。大更新赠送 20 个隔空投送特效。",
-  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/download/v1.0.20/Magicgift-Setup-1.0.20.exe",
-  "sha256": "ada39f9f0d16dc21bc7e917634ffebf4e7175b6756b50c9f9c060407c19b6c3d",
-  "size": 99542506,
-  "publishedAt": "2027-01-01"
+  "latestVersion": "1.0.25",
+  "notes": "UI主题挑选小家绘画心得工具整理。",
+  "downloadUrl": "https://github.com/guiqianhe-commits/magicgift-server/releases/download/v1.0.25/Magicgift-Setup-1.0.25.exe",
+  "sha256": "134dbad99a32fe0fb57bab893c9844ad72433bd0545b6a7850a83b7b7122dca9",
+  "size": 99627093,
+  "publishedAt": "2027-01-02"
 }
